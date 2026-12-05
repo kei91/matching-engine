@@ -232,3 +232,32 @@ This is what the p50 instability at 50% actually was: with the population split 
 **A median can be an accurate summary of a distribution that does not exist.** Nothing in this system takes ~228 ns *and* is typical; the typical order either takes 160 ns or 100 µs. This is the strongest form of the percentiles-over-mean argument in this file: there, the mean was merely pulled off-centre by a tail; here a headline percentile is precisely correct and still completely misleading, and only the shape shows it.
 
 **Caveat — the observer effect is 18% of capacity.** Capacity has to be measured at the slowest stage *including instrumentation*: `match()` ~91 ns + `pop()` ~36 ns (acquire load + release store = inter-core cache-line transfer) + 2× `rdtsc::now()` ~27 ns ≈ 154 ns when each part is timed separately; timing the loop as a whole gives 121 ns, the difference being the extra `rdtsc` pairs the piecewise measurement itself adds. Timing `match()` alone gives 91 ns and overstates capacity by ~70%; the first corrected run used that number, so every level above ~60% silently requested a rate the consumer could never serve, and all of them returned the identical "queue is full" latency (~131 µs flat from 50% to 95%). The flat plateau, not the absolute values, was the clue.
+
+### ➖ Thread pinning: `pthread_setaffinity_np` vs `taskset` — no measurable effect
+
+#### Problem:
+The pipeline bench ran under `taskset -c 0,2`. That restricts the *process* to cores {0, 2}; it says nothing about which thread runs where. In principle the scheduler may migrate a thread between the two cores (losing its cache) or put both on one core for a while. Pinning each thread explicitly should remove that freedom — the question is whether the freedom was ever being used.
+
+#### Solution:
+- Each thread pins itself as the **first line of its lambda** (`pthread_setaffinity_np(pthread_self(), …)`), so not a single timed iteration runs before the pin takes effect. Pinning from `main` after `std::thread` is constructed would leave a window where the thread is already running on an arbitrary core.
+- Producer → core 0, consumer → core 2: distinct physical cores, same as before (0/4 and 2/6 are hyperthread siblings; siblings share L1/L2, so the queue's cache lines would never cross cores and the bench would measure a different system).
+- Pin failure `abort()`s. A run that silently failed to pin produces numbers that look normal and can't be compared — worse than no numbers. (`std::exit` was rejected: it runs static destructors while the other thread is still running.)
+- `--no-pin` keeps the old behaviour; any unknown argument is an error, so a typo can't quietly produce a "no-pin" series that was actually pinned.
+- `bench_reps.py --ab=--no-pin` runs the two variants **interleaved** (A B A B …). Over a series the laptop heats up and turbo drifts down; running all of A then all of B would hand B a hotter machine.
+
+**Results** (`./utils/bench_reps.py -n 7 --ab=--no-pin`, median of 7 reps each, interleaved):
+
+| load | A pinned p50 | B no-pin p50 | A p99 | B p99 | A p99.9 | B p99.9 |
+|------|-------------|--------------|-------|-------|---------|---------|
+| 10%  | 215 | 211 | 2 843 | 2 547 | 139 486 | 151 052 |
+| 30%  | 208 | 207 | 56 259 | 120 460 | 161 531 | 161 783 |
+| 50%  | 210 | 210 | 170 098 | 146 265 | 229 187 | 227 826 |
+| 70%  | 125 731 ‡ | 123 320 ‡ | 187 681 | 169 994 | 260 641 | 256 243 |
+| 95% (achieved M/s) | 6.37 | 6.22 | | | | |
+
+Service time per run: A 114.7–136.3 ns (spread 1.19×), B 112.9–150.8 ns (spread 1.34×). ‡ 70% is the bistable knee in this series — p50 swings ~600× between reps in both variants.
+
+**Conclusion:**
+No difference outside run-to-run noise: p50, knee position, queued-mode hump and saturation rate all match. Two always-busy threads on a two-core `taskset` give the scheduler no reason to migrate anything — each thread already owns a core, so `taskset` was de facto producing the same placement. Pinning stays in (it costs nothing and makes placement deterministic), but its value shows up only when runnable threads outnumber cores — i.e. the MPSC step, where `--no-pin` is already in place to A/B it.
+
+**Caveat — the machine, not the code, dominated this session.** Service time spreads 1.2–1.3× between identical runs, so this bench cannot resolve any effect smaller than ~20%. One source was found: **an external display on HDMI**. With it connected, service time was ~131 ns, the knee sat at 50%, saturation at 5.5 M/s, and the no-pin variant showed a 40–170× low-load tail spread that *looked* like a pinning effect. Unplugged, the same A/B gives ~127 ns, knee at 70%, saturation 6.4 M/s, and the "effect" vanished. Likely mechanism: on this laptop HDMI is driven by the discrete GPU, which wakes, heats the shared cooling, and pulls turbo down. Benchmark with no external display.

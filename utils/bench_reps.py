@@ -20,6 +20,15 @@ USAGE:
     ./utils/bench_reps.py -n 3                  # 3 reps
     ./utils/bench_reps.py -c bench-latency      # a different dev.sh command
     ./utils/bench_reps.py -n 7 -c bench-pipeline
+    ./utils/bench_reps.py -n 7 --ab=--no-pin    # A/B: plain vs --no-pin, interleaved
+
+A/B MODE:
+    --ab=ARGS runs two variants - A (no extra args) and B (ARGS passed to the
+    bench) - interleaved A B A B ..., -n reps each. Interleaving matters: a
+    laptop heats up over a series, turbo frequency drifts down, and running
+    all of A then all of B would hand B a hotter machine. Interleaved, the
+    drift lands on both variants equally, so the A/B difference is the change
+    you made rather than the temperature.
 
 The machine must be stable: each rep goes through dev.sh, which runs the
 governor + preflight gate. If preflight refuses, this aborts rather than
@@ -66,57 +75,39 @@ def spread(xs):
     return hi / lo if lo > 0 else float("inf")
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__,
-                                 formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("-n", "--reps", type=int, default=5, help="number of runs (default 5)")
-    ap.add_argument("-c", "--cmd", default="bench-pipeline",
-                    help="dev.sh subcommand to run (default bench-pipeline)")
-    ap.add_argument("--timeout", type=int, default=1800,
-                    help="per-run timeout in seconds (default 1800)")
-    args = ap.parse_args()
+def run_once(cmd, extra, timeout, label):
+    try:
+        out = subprocess.run(["./utils/dev.sh", cmd, *extra],
+                             capture_output=True, text=True,
+                             timeout=timeout).stdout
+    except subprocess.TimeoutExpired:
+        sys.exit(f"{label} exceeded {timeout}s - aborting")
 
-    os.chdir(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+    if "Environment not stable" in out:
+        sys.exit("preflight refused the run - machine not stable. "
+                 "Fix it (governor/battery) and retry; do not average a throttled run.")
 
-    all_rows, service, capacity = {}, [], []
+    rows, s, c = parse_run(out)
+    if not rows:
+        sys.exit(f"{label}: no table rows parsed - did the output format change "
+                 f"or did the bench reject its arguments?\n\n{out}")
+
     header = None
+    for line in out.splitlines():
+        if "p50" in line and "|" in line:
+            header = line
+            break
+    return rows, s, c, header
 
-    for rep in range(1, args.reps + 1):
-        print(f"--- rep {rep}/{args.reps} ---", flush=True)
-        try:
-            out = subprocess.run(["./utils/dev.sh", args.cmd],
-                                 capture_output=True, text=True,
-                                 timeout=args.timeout).stdout
-        except subprocess.TimeoutExpired:
-            sys.exit(f"rep {rep} exceeded {args.timeout}s - aborting")
 
-        if "Environment not stable" in out:
-            sys.exit("preflight refused the run - machine not stable. "
-                     "Fix it (governor/battery) and retry; do not average a throttled run.")
-
-        rows, s, c = parse_run(out)
-        if not rows:
-            sys.exit(f"rep {rep}: no table rows parsed - did the output format change?\n\n{out}")
-
-        # Keep the bench's own column header so the summary is self-describing.
-        if header is None:
-            for line in out.splitlines():
-                if "p50" in line and "|" in line:
-                    header = line
-                    break
-
-        for load, vals in rows.items():
-            all_rows.setdefault(load, []).append(vals)
-        if s is not None:
-            service.append(s)
-        if c is not None:
-            capacity.append(c)
-
+def report(title, reps, all_rows, service, capacity, header):
     ncols = min(len(v) for vs in all_rows.values() for v in vs)
 
-    print(f"\n\n=== medians over {args.reps} reps ({args.cmd}) ===")
+    print(f"\n\n=== medians over {reps} reps ({title}) ===")
     if service:
         print(f"service time: {st.median(service):.1f} ns/order  (spread {spread(service):.2f}x)")
+        # Per-run, in run order: a steady climb is the machine heating up.
+        print("  per run:    " + " ".join(f"{x:.1f}" for x in service))
     if capacity:
         print(f"capacity:     {st.median(capacity):.2f} M orders/s  (spread {spread(capacity):.2f}x)")
     print()
@@ -146,7 +137,7 @@ def main():
     if len(names) != ncols:
         names = [f"col{i + 1}" for i in range(ncols)]
 
-    print(f"\n=== run-to-run spread (max/min over {args.reps} reps) ===")
+    print(f"\n=== run-to-run spread (max/min over {reps} reps, {title}) ===")
     print("A number is only worth quoting to the precision its spread supports.")
     print("load | " + " | ".join(f"{n:>7}" for n in names))
 
@@ -169,6 +160,48 @@ def main():
         print("   Either the runs straddle a regime boundary (see the knee section in")
         print("   BENCHMARKS.md) or the machine was noisy. Inspect the per-run output")
         print("   and the distribution shape before quoting anything from that row.")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("-n", "--reps", type=int, default=5, help="number of runs (default 5)")
+    ap.add_argument("-c", "--cmd", default="bench-pipeline",
+                    help="dev.sh subcommand to run (default bench-pipeline)")
+    ap.add_argument("--timeout", type=int, default=1800,
+                    help="per-run timeout in seconds (default 1800)")
+    ap.add_argument("--ab", metavar="ARGS", default=None,
+                    help="A/B mode: interleave plain runs with runs passing ARGS "
+                         "(space-separated) to the bench. Write it as --ab=--no-pin.")
+    args = ap.parse_args()
+
+    os.chdir(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+
+    variants = [("A: " + args.cmd, [])]
+    if args.ab is not None:
+        variants.append(("B: " + args.cmd + " " + args.ab, args.ab.split()))
+
+    data = {name: {"rows": {}, "service": [], "capacity": [], "header": None}
+            for name, _ in variants}
+
+    for rep in range(1, args.reps + 1):
+        for name, extra in variants:
+            label = f"rep {rep}/{args.reps} [{name}]"
+            print(f"--- {label} ---", flush=True)
+            rows, s, c, header = run_once(args.cmd, extra, args.timeout, label)
+            d = data[name]
+            for load, vals in rows.items():
+                d["rows"].setdefault(load, []).append(vals)
+            if s is not None:
+                d["service"].append(s)
+            if c is not None:
+                d["capacity"].append(c)
+            if d["header"] is None:
+                d["header"] = header
+
+    for name, _ in variants:
+        d = data[name]
+        report(name, args.reps, d["rows"], d["service"], d["capacity"], d["header"])
 
 
 if __name__ == "__main__":
