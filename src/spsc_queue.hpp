@@ -5,6 +5,9 @@
 
 template <typename T, std::size_t N>
 class SPSCQueue {
+    static_assert((N & (N - 1)) == 0, "N must be a power of two");
+    static_assert(N >= 2, "N must be at least 2 (capacity is N-1)");
+
     std::array<T, N> m_buffer;
 
     alignas(64) std::atomic<std::size_t> read{0};
