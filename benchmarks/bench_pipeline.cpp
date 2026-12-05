@@ -25,8 +25,12 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <thread>
 #include <vector>
+#include <iostream>
+#include <pthread.h>
+#include <cstring>
 #include <x86intrin.h> // _mm_pause in the spin loop
 
 namespace {
@@ -45,6 +49,11 @@ constexpr double LOADS[]  = { 0.10, 0.30, 0.50, 0.70, 0.85, 0.95 };
 constexpr uint64_t HIST_MAX_NS   = 10000000;
 constexpr uint64_t HIST_BUCKET_NS = 1;
 
+constexpr unsigned int PRODUCER_CORE = 0;
+constexpr unsigned int CONSUMER_CORE = 2;
+
+bool pin_to_core = false;
+
 // Alternating buy/sell at the same price: each order crosses the resting one on
 // the opposite side, so the match path runs for real and the book stays small.
 // This keeps the measurement in steady state - no unbounded std::list growth,
@@ -55,6 +64,20 @@ Order make_order(uint64_t i) {
                   MID,
                   /*quantity=*/100,
                   /*timestamp=*/0 }; // stamped at push time below
+}
+
+void pinThreadToCore(unsigned int core){
+    cpu_set_t cpuset;
+    CPU_ZERO(&cpuset);
+    CPU_SET(core, &cpuset);
+
+    pthread_t thread = pthread_self();
+    int s = pthread_setaffinity_np(thread, sizeof(cpu_set_t), &cpuset);
+
+    if (s != 0) {
+        std::cerr << "Failed to pin thread to core " << core << " with error: " << std::strerror(s) << "\n";
+        std::abort();
+    }
 }
 
 // Busy-wait until the TSC reaches `deadline`. We spin rather than sleep because
@@ -84,6 +107,8 @@ double measure_service_ns(double tpns) {
     SPSCQueue<Order, 1024> queue;
 
     std::thread producer([&] {
+        if (pin_to_core) pinThreadToCore(PRODUCER_CORE);
+
         for (uint64_t i = 0; i < TOTAL; ++i) {
             Order o = make_order(i);
             o.timestamp = rdtsc::now();          // same work as the real run
@@ -95,6 +120,8 @@ double measure_service_ns(double tpns) {
     uint64_t checksum = 0;    // print checksum to be sure compliler don´t skip / optimize this part
 
     std::thread consumer([&] {
+        if (pin_to_core) pinThreadToCore(CONSUMER_CORE);
+
         OrderBook book;
         Order o;
         for (uint64_t i = 0; i < WARMUP; ++i) {   // warm up, untimed
@@ -137,6 +164,8 @@ LatencyHistogram run_at_load(double tpns, double load, double service_ns) {
     uint64_t prod_begin = 0, prod_end = 0;
 
     std::thread producer([&] {
+        if (pin_to_core) pinThreadToCore(PRODUCER_CORE);
+
         prod_begin = rdtsc::read_raw();
         uint64_t next = prod_begin;
         for (uint64_t i = 0; i < TOTAL; ++i) {
@@ -153,6 +182,8 @@ LatencyHistogram run_at_load(double tpns, double load, double service_ns) {
 
     LatencyHistogram hist(HIST_MAX_NS, HIST_BUCKET_NS);
     std::thread consumer([&] {
+        if (pin_to_core) pinThreadToCore(CONSUMER_CORE);
+
         OrderBook book;                           // lives entirely in this thread
         Order o;
         for (uint64_t i = 0; i < TOTAL; ++i) {
@@ -197,7 +228,19 @@ LatencyHistogram run_at_load(double tpns, double load, double service_ns) {
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+
+    pin_to_core = true;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--no-pin") == 0) {
+            pin_to_core = false;
+        }
+        else {
+            std::cerr << "Undefined argument " << argv[i] << "\nusage: bench_pipeline [--no-pin]\n";
+            return 1;
+        }
+    }
+
     const double tpns = rdtsc::ticks_per_ns();
     std::printf("calibration: %.3f cycles/ns (~%.2f GHz)\n\n", tpns, tpns);
 
