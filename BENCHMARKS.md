@@ -107,7 +107,7 @@ The lock-free `SPSCQueue` (`src/spsc_queue.hpp`) uses two atomic indices: `read`
 | cv            | 8.0 %              | 7.5 %               |
 
 **Conclusion:**
-Splitting the two indices onto separate cache lines gives **~40% more throughput** (58 → 99 M items/s). The win only appears with the two threads on *different* cores — on a single core (or hyperthread siblings) there is no inter-core line transfer to eliminate. Measured with `taskset -c 0,2` to keep producer and consumer on distinct physical cores.
+Splitting the two indices onto separate cache lines gives **~1.7× throughput** (58 → 99 M items/s, +70%; time per op 17.3 → 10.1 ns, −42%). The win only appears with the two threads on *different* cores — on a single core (or hyperthread siblings) there is no inter-core line transfer to eliminate. Measured with `taskset -c 0,2` to keep producer and consumer on distinct physical cores.
 
 ### Correctness: ThreadSanitizer
 
