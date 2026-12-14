@@ -261,3 +261,33 @@ Service time per run: A 114.7–136.3 ns (spread 1.19×), B 112.9–150.8 ns (sp
 No difference outside run-to-run noise: p50, knee position, queued-mode hump and saturation rate all match. Two always-busy threads on a two-core `taskset` give the scheduler no reason to migrate anything — each thread already owns a core, so `taskset` was de facto producing the same placement. Pinning stays in (it costs nothing and makes placement deterministic), but its value shows up only when runnable threads outnumber cores — i.e. the MPSC step, where `--no-pin` is already in place to A/B it.
 
 **Caveat — the machine, not the code, dominated this session.** Service time spreads 1.2–1.3× between identical runs, so this bench cannot resolve any effect smaller than ~20%. One source was found: **an external display on HDMI**. With it connected, service time was ~131 ns, the knee sat at 50%, saturation at 5.5 M/s, and the no-pin variant showed a 40–170× low-load tail spread that *looked* like a pinning effect. Unplugged, the same A/B gives ~127 ns, knee at 70%, saturation 6.4 M/s, and the "effect" vanished. Likely mechanism: on this laptop HDMI is driven by the discrete GPU, which wakes, heats the shared cooling, and pulls turbo down. Benchmark with no external display.
+
+### ✅/➖ Consumer batching: `SPSCQueue::pop_batch` — throughput yes, latency no
+
+#### Problem:
+Per order the consumer paid ~36 ns in `pop()`, almost all of it cross-core cache traffic: an acquire load of `write` (a line the producer just modified → miss) and a release store of `read` (a line the producer keeps reading → the consumer must take ownership back). Both are per-item costs that do not need to be per-item.
+
+#### Solution:
+- `pop_batch(T* buf, size_t max) -> size_t`: one acquire load of `write`, copy out up to `max` items, one release store of `read`. Available count is `(write - read) & (N - 1)` — correct across wrap-around because N is a power of two (another reason for the `static_assert`).
+- Caller-owned buffer, allocated once outside the loop: returning a `std::vector` would put a heap allocation on the hot path.
+- `bench_pipeline --batch` (batch of 8). `done` is still stamped after **every** `match`: stamping once per batch would charge the first order in a batch for the seven matches that ran after its result was ready.
+- Warmup asks for at most `WARMUP - index` items, so no popped order is silently dropped (dropping them hung the bench: the measured loop waited for orders that had already been consumed).
+- Concurrent tests under TSan; they now use `std::jthread` + `stop_token` so a failed `ASSERT` reports cleanly instead of `std::terminate` (or a hang with a producer spinning on a full queue).
+
+**Results** (`./utils/bench_reps.py -n 7 --ab=--batch`, interleaved, Chrome closed, no external display):
+
+| | A per-item `pop` | B `pop_batch` (8) |
+|---|---|---|
+| service time, median of 7 | 122.6 ns | **90.2 ns** (−26%) |
+| B faster in | | 6 of 7 paired runs |
+| queued-mode hump | ~124 µs | ~94 µs (= 1023 × 90 ns ✓) |
+| saturation (achieved at 85–95%) | ~6.1 M/s | **~7.0–7.5 M/s** |
+| p50 at ~10% load | 207 ns | 217 ns |
+| knee, in absolute M/s | ~5.7 M/s | ~5.5 M/s (bistable at 50% = 5.55 M/s) |
+
+**Conclusion:**
+Batching is a **throughput** optimisation, not a latency one. Service time — measured with a permanently full queue — drops 26%, and the saturation rate rises ~15–20%. But compared at equal *absolute* arrival rate, as it must be (each variant's "50%" is a different number of orders/s), the knee does not move and low-load p50 does not improve. The reason is structural: under light load the queue is almost always empty, so `pop_batch` returns 1 item and pays exactly the per-item cost it was meant to amortise. Batches only form where there is a backlog — saturation, or draining after a consumer stall — and that is exactly where the gain shows up. The batch size adapts on its own; nothing to tune.
+
+Comparing by percent of own capacity would have made B look like it moved the knee from ~4 to ~5.5 M/s "at the same load" — the same trap as quoting `match()` in isolation: a number measured under conditions the system does not actually run in.
+
+**Open:** the saving (~32–54 ns depending on series) is in the same range as, or larger than, the whole per-item `pop` (~36 ns). Hypotheses: both the `write` miss and the `read` ownership transfer are amortised, plus the producer is no longer stalled on a `read` line that bounces every item. Not yet verified — `perf c2c` would show the cross-core line transfers directly. Also unexplained: two of seven B runs sat at 124 ns (vs 84–91 for the rest).
