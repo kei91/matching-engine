@@ -32,6 +32,7 @@
 #include <pthread.h>
 #include <cstring>
 #include <x86intrin.h> // _mm_pause in the spin loop
+#include <algorithm>
 
 namespace {
 
@@ -51,8 +52,10 @@ constexpr uint64_t HIST_BUCKET_NS = 1;
 
 constexpr unsigned int PRODUCER_CORE = 0;
 constexpr unsigned int CONSUMER_CORE = 2;
+constexpr uint64_t     BATCH_SIZE    = 8;
 
-bool pin_to_core = false;
+bool pin_to_core    = false;
+bool use_batch      = false;
 
 // Alternating buy/sell at the same price: each order crosses the resting one on
 // the opposite side, so the match path runs for real and the book stays small.
@@ -78,6 +81,15 @@ void pinThreadToCore(unsigned int core){
         std::cerr << "Failed to pin thread to core " << core << " with error: " << std::strerror(s) << "\n";
         std::abort();
     }
+}
+
+size_t spinPopBatch(SPSCQueue<Order, 1024>& queue, Order* orders, size_t batchSize) {
+    size_t batch_size = queue.pop_batch(orders, batchSize);
+    while (batch_size == 0) {
+        batch_size = queue.pop_batch(orders, batchSize);
+    }
+
+    return batch_size;
 }
 
 // Busy-wait until the TSC reaches `deadline`. We spin rather than sleep because
@@ -123,19 +135,47 @@ double measure_service_ns(double tpns) {
         if (pin_to_core) pinThreadToCore(CONSUMER_CORE);
 
         OrderBook book;
-        Order o;
-        for (uint64_t i = 0; i < WARMUP; ++i) {   // warm up, untimed
-            while (!queue.pop(o)) {}
-            book.match(o);
-            checksum += rdtsc::now() - o.timestamp;
+        if (use_batch) {
+            Order orders[BATCH_SIZE];
+            uint64_t index = 0;
+            while (index < WARMUP) {
+                size_t bs = std::min(BATCH_SIZE, WARMUP - index);
+                size_t batch_size = spinPopBatch(queue, orders, bs);
+
+                for (size_t i = 0; i < batch_size; ++i) {
+                    book.match(orders[i]);
+                    checksum += rdtsc::now() - orders[i].timestamp;
+                    ++index;
+                }
+            }
+
+            begin = rdtsc::read_raw();
+            while (index < TOTAL) {
+                size_t batch_size = spinPopBatch(queue, orders, BATCH_SIZE);
+
+                for (size_t i = 0; i < batch_size; ++i) {
+                    book.match(orders[i]);
+                    checksum += rdtsc::now() - orders[i].timestamp;
+                    ++index;
+                }
+            }
+            end = rdtsc::read_raw();
         }
-        begin = rdtsc::read_raw();
-        for (uint64_t i = WARMUP; i < TOTAL; ++i) {
-            while (!queue.pop(o)) { /* spin: queue empty */ }
-            book.match(o);
-            checksum += rdtsc::now() - o.timestamp;
+        else {
+            Order o;
+            for (uint64_t i = 0; i < WARMUP; ++i) {   // warm up, untimed
+                while (!queue.pop(o)) {}
+                book.match(o);
+                checksum += rdtsc::now() - o.timestamp;
+            }            
+            begin = rdtsc::read_raw();
+            for (uint64_t i = WARMUP; i < TOTAL; ++i) {
+                while (!queue.pop(o)) { /* spin: queue empty */ }
+                book.match(o);
+                checksum += rdtsc::now() - o.timestamp;
+            }
+            end = rdtsc::read_raw();
         }
-        end = rdtsc::read_raw();
     });
 
     producer.join();
@@ -185,15 +225,37 @@ LatencyHistogram run_at_load(double tpns, double load, double service_ns) {
         if (pin_to_core) pinThreadToCore(CONSUMER_CORE);
 
         OrderBook book;                           // lives entirely in this thread
-        Order o;
-        for (uint64_t i = 0; i < TOTAL; ++i) {
-            while (!queue.pop(o)) { /* spin: queue empty, producer will fill */ }
 
-            book.match(o);                        // process through the order book
+        if (use_batch) {
+            Order orders[BATCH_SIZE];
 
-            const uint64_t done = rdtsc::now();
-            if (i >= WARMUP)
-                hist.record(static_cast<uint64_t>(rdtsc::to_ns(done - o.timestamp, tpns)));
+            uint64_t index = 0;
+            while (index < TOTAL) {
+                size_t batch_size = spinPopBatch(queue, orders, BATCH_SIZE);
+
+                for (size_t i = 0; i < batch_size; ++i) {
+                    book.match(orders[i]);
+
+                    const uint64_t done = rdtsc::now();
+                    if (index >= WARMUP)
+                        hist.record(static_cast<uint64_t>(rdtsc::to_ns(done - orders[i].timestamp, tpns)));                    
+
+                    ++index;
+                }
+
+            }
+        }
+        else {        
+            Order o;
+            for (uint64_t i = 0; i < TOTAL; ++i) {
+                while (!queue.pop(o)) { /* spin: queue empty, producer will fill */ }
+
+                book.match(o);                        // process through the order book
+
+                const uint64_t done = rdtsc::now();
+                if (i >= WARMUP)
+                    hist.record(static_cast<uint64_t>(rdtsc::to_ns(done - o.timestamp, tpns)));
+            }
         }
     });
 
@@ -231,15 +293,22 @@ LatencyHistogram run_at_load(double tpns, double load, double service_ns) {
 int main(int argc, char** argv) {
 
     pin_to_core = true;
+    use_batch = false;
+
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--no-pin") == 0) {
             pin_to_core = false;
         }
+        else if (std::strcmp(argv[i], "--batch") == 0) {
+            use_batch = true;
+        }
         else {
-            std::cerr << "Undefined argument " << argv[i] << "\nusage: bench_pipeline [--no-pin]\n";
+            std::cerr << "Undefined argument " << argv[i] << "\nusage: bench_pipeline [--no-pin][--batch]\n";
             return 1;
         }
     }
+
+    printf("Order:  sizeof=%zu align=%zu\n", sizeof(Order), alignof(Order));
 
     const double tpns = rdtsc::ticks_per_ns();
     std::printf("calibration: %.3f cycles/ns (~%.2f GHz)\n\n", tpns, tpns);

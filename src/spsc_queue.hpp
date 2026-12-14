@@ -2,6 +2,7 @@
 
 #include <array>
 #include <atomic>
+#include <algorithm>
 
 template <typename T, std::size_t N>
 class SPSCQueue {
@@ -37,5 +38,21 @@ public:
         std::size_t next = (cur + 1) & (N - 1);
         read.store(next, std::memory_order_release);        
         return true;
+    }
+
+    std::size_t pop_batch(T* buf, std::size_t size) {
+        std::size_t cur = read.load(std::memory_order_relaxed);
+        std::size_t  available = write.load(std::memory_order_acquire);
+
+        if (cur == available)
+            return 0;
+
+        size = std::min((available - cur)& (N - 1), size);
+        for (size_t i = 0; i < size; ++i)
+            buf[i] = m_buffer[(cur + i) & (N - 1)];
+
+        std::size_t next = (cur + size) & (N - 1);
+        read.store(next, std::memory_order_release);        
+        return size;
     }
 };

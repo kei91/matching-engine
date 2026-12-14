@@ -162,3 +162,55 @@ TEST(SPSCQueueTest, Interleaved) {
 
     EXPECT_EQ(expected, next);
 }
+
+TEST(SPSCQueueTest, BatchPopExactly) {
+    SPSCQueue<int, 4> q;
+    EXPECT_TRUE(q.push(1));
+    EXPECT_TRUE(q.push(2));
+    EXPECT_TRUE(q.push(3));
+    
+    int arr[2];
+    ASSERT_EQ(q.pop_batch(arr, 2), 2);
+}
+
+TEST(SPSCQueueTest, BatchPopLess) {
+    SPSCQueue<int, 4> q;
+    EXPECT_TRUE(q.push(1));
+    EXPECT_TRUE(q.push(2));
+    
+    int arr[8];
+    ASSERT_EQ(q.pop_batch(arr, 8), 2);
+}
+
+TEST(SPSCQueueTest, BatchPopCircle) {
+    SPSCQueue<int, 4> q;
+    EXPECT_TRUE(q.push(1));
+    EXPECT_TRUE(q.push(2));
+    EXPECT_TRUE(q.push(3));
+
+    int out;
+    EXPECT_TRUE(q.pop(out));
+    EXPECT_TRUE(q.pop(out));
+
+    EXPECT_TRUE(q.push(4));
+    EXPECT_TRUE(q.push(5));
+
+    int arr[8];
+    ASSERT_EQ(q.pop_batch(arr, 8), 3);
+
+    ASSERT_EQ(arr[0], 3);
+    ASSERT_EQ(arr[1], 4);
+    ASSERT_EQ(arr[2], 5);
+}
+
+TEST(SPSCQueueTest, BatchPopCheckArray) {
+    SPSCQueue<int, 4> q;
+    EXPECT_TRUE(q.push(1));
+    EXPECT_TRUE(q.push(2));
+    
+    int arr[8];
+    ASSERT_EQ(q.pop_batch(arr, 8), 2);
+
+    ASSERT_EQ(arr[0], 1);
+    ASSERT_EQ(arr[1], 2);
+}
